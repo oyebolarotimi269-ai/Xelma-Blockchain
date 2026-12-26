@@ -163,6 +163,12 @@ pub enum DataKeyExt {
     Amendment(u64),
     /// Monotonic counter for amendment IDs (Issue #363).
     NextAmendmentId,
+    /// Stake-weighted oracle committee registry: Vec<CommitteeMember> (Issue #946).
+    CommitteeMembers,
+    /// Committee quorum in basis points of active stake (Issue #946).
+    CommitteeQuorumBps,
+    /// Collateral token (SAC) address; set = RealToken collateral mode (Issue #947).
+    CollateralToken,
 }
 
 /// Parameterised and round-scoped storage keys.
@@ -186,6 +192,8 @@ pub enum DataKeyScoped {
     PrecisionCommitment(u64, Address),
     /// Ordered participant list for a round: round_id → Vec<Address>
     RoundParticipants(u64),
+    /// Deferred oracle outcome awaiting the end of its dispute window.
+    PendingOutcome(u64),
     /// Marker for a cancelled round: round_id → true
     CancelledRound(u64),
     /// Per-round consumed oracle nonce: (round_id, nonce) → true.
@@ -222,6 +230,10 @@ pub enum DataKeyScoped {
     /// which is not unique on its own: a round can be cancelled and replaced
     /// within a single ledger. This marker lets settlement reject a payload whose
     /// `start_ledger` resolves to a different round than the active one.
+    ///
+    /// The marker is retained permanently: neither `cancel_round` nor
+    /// `resolve_round` removes it (see `PROTOCOL_SPEC.md` invariant I10-A and
+    /// `STORAGE_DESIGN.md`).
     RoundStartLedger(u32),
 }
 
@@ -499,6 +511,17 @@ pub struct Round {
     pub mode: RoundMode,      // Round mode: UpDown (0) or Precision (1)
 }
 
+/// Validated oracle result staged until its dispute window closes.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingOutcome {
+    pub round: Round,
+    pub final_price: u128,
+    pub confidence: Option<u32>,
+    pub resolved_at_ledger: u32,
+    pub deadline_ledger: u32,
+}
+
 /// Aggregated active-round pool composition for frontend transparency.
 ///
 /// Up/Down rounds populate the up/down pools, counts, and stake ratios.
@@ -604,10 +627,12 @@ pub enum RoundArchiveStatus {
 /// | 5    | MULTIPLE_ISSUES | critical | Two or more issues detected simultaneously|
 /// | 6    | CLAIMS_ONLY     | warning  | `RuntimeMode::ClaimsOnly`                 |
 /// | 7    | ACCESS_RESTRICTED | info   | Allowlist mode on; otherwise healthy      |
+/// | 8    | AWAITING_FINALIZE | warning | Staged dispute outcome not finalized yet  |
 ///
-/// Precedence: PAUSED > MULTIPLE_ISSUES > CLAIMS_ONLY > ORACLE_STALE >
-/// ROUND_STALE > NO_ACTIVE_ROUND > ACCESS_RESTRICTED > HEALTHY. ClaimsOnly,
-/// stale oracle and stale round each count as one issue.
+/// Precedence: PAUSED > MULTIPLE_ISSUES > CLAIMS_ONLY > AWAITING_FINALIZE >
+/// ORACLE_STALE > ROUND_STALE > NO_ACTIVE_ROUND > ACCESS_RESTRICTED > HEALTHY.
+/// ClaimsOnly, stale oracle, stale round and a staged dispute outcome each
+/// count as one issue.
 ///
 /// ## Phase codes (`active_round_phase`)
 ///
@@ -648,6 +673,20 @@ pub struct ProtocolHealthStatus {
     pub ledger_timestamp: u64,
     /// Composite status code (see mapping table above)
     pub status_code: u32,
+    /// Configured dispute-window length in ledgers (`0` = no dispute window,
+    /// settlement is immediate)
+    pub dispute_ledgers: u32,
+    /// `true` when a resolved round is staged in `PendingDisputes` and is
+    /// waiting for `finalize_round` (or `void_round`). Claims stay locked
+    /// (`ClaimLocked`) until it is finalized.
+    pub pending_outcome: bool,
+    /// Ledger at which `finalize_round` becomes callable. `0` when
+    /// `pending_outcome` is `false`.
+    pub pending_outcome_deadline: u32,
+    /// `true` when `pending_outcome` is `true` and the current ledger is at or
+    /// past `pending_outcome_deadline` — i.e. finalization is overdue and
+    /// `finalize_round` should be called now.
+    pub finalize_overdue: bool,
 }
 
 /// Compact historical round summary persisted after resolve or cancel.
@@ -1020,11 +1059,14 @@ pub enum AmendmentStatus {
     Pending = 0,
     /// Veto has been exercised, proposal is cancelled
     Vetoed = 1,
-    /// Timelock period has elapsed, ready for activation
+    /// Timelock period has elapsed, ready for activation. Only reported by
+    /// `get_amendment`; storage keeps `Pending` until activation.
     ActivationReady = 2,
-    /// Amendment has been activated and parameter changed
+    /// Amendment has been activated. Note: activation currently records the
+    /// status only; it does not yet apply `new_value` to the parameter.
     Activated = 3,
-    /// Amendment expired before activation
+    /// Amendment expired before activation. Reserved: no code path currently
+    /// produces it (amendments have no activation expiry).
     Expired = 4,
 }
 
